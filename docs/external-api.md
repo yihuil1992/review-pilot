@@ -66,6 +66,8 @@ GET /api/v1/reviews?limit=50&status=unhandled&locationId=...
 GET /api/v1/reviews?limit=50&cursor=<nextCursor>
 ```
 
+Review lists accept `status=unhandled` (default), `replied`, `handled` or `all`. The list and detail responses include `queueStatus`. A Google owner reply takes precedence over the workflow `status`; its text is in `publishedReply` and its optional timestamp is in `replyPublishedAt`. Manually handled reviews and completed test publishes without a Google reply appear under `handled`.
+
 Do not modify or interpret cursors.
 
 ## Writes And Idempotency

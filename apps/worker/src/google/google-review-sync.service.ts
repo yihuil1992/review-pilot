@@ -1,8 +1,7 @@
-import { assertExternalActionsAllowed } from "@review-pilot/shared";
 import { Inject, Injectable, OnApplicationShutdown } from "@nestjs/common";
 import { Cron, CronExpression } from "@nestjs/schedule";
 import { Prisma } from "@review-pilot/db";
-import { semanticJobNames, semanticQueueName, type SemanticJobData } from "@review-pilot/shared";
+import { assertExternalActionsAllowed, googleOwnerReplyFields, semanticJobNames, semanticQueueName, type SemanticJobData } from "@review-pilot/shared";
 import { Queue } from "bullmq";
 import { PrismaService } from "../prisma.service.js";
 import { CryptoService } from "../security/crypto.service.js";
@@ -78,7 +77,7 @@ export class GoogleReviewSyncService implements OnApplicationShutdown {
     const previousStatus = await this.readStatus();
     const enabledAt = resolveEnabledAt(previousStatus, startedAt);
     const syncWindow = {
-      start: previousStatus?.lastFinishedAt ? new Date(previousStatus.lastFinishedAt) : enabledAt,
+      start: parseDate(previousStatus?.status === "succeeded" ? previousStatus.syncWindowEndAt : previousStatus?.syncWindowStartAt) ?? enabledAt,
       end: startedAt
     };
     const status = {
@@ -180,39 +179,32 @@ export class GoogleReviewSyncService implements OnApplicationShutdown {
       }
 
       const response = await googleFetch<GoogleReviewsResponse>(url.toString(), token);
-      for (const review of response.reviews ?? []) {
-        if (!isReviewInSyncWindow(review, syncWindow)) {
-          continue;
+      const page = response.reviews ?? [];
+      const stored = await this.prisma.review.findMany({
+        where: { businessLocationId: location.id, googleReviewId: { in: page.map(providerReviewId) } },
+        select: {
+          id: true, googleReviewId: true, status: true, authorName: true, rating: true, reviewText: true,
+          reviewCreatedAt: true, hasOwnerReply: true, publishedReply: true, replyPublishedAt: true
         }
+      });
+      const byGoogleId = new Map(stored.map((item) => [item.googleReviewId, item]));
+      for (const review of page) {
+        const googleReviewId = providerReviewId(review);
+        const existing = byGoogleId.get(googleReviewId);
+        const updateData = reviewUpdateData(review);
+        // Also reconcile replies on known older reviews missed by earlier sync windows.
+        const repairStatus = existing && updateData.hasOwnerReply && existing.status !== "published";
+        if (!isReviewInSyncWindow(review, syncWindow) && !repairStatus &&
+            !(existing && ownerReplyChanged(existing, updateData))) continue;
 
         reviewsSeen += 1;
-        const googleReviewId = review.reviewId ?? review.name.split("/").pop() ?? review.name;
-        const existing = await this.prisma.review.findUnique({
-          where: {
-            businessLocationId_googleReviewId: {
-              businessLocationId: location.id,
-              googleReviewId
-            }
-          },
-          select: {
-            id: true,
-            authorName: true,
-            rating: true,
-            reviewText: true,
-            reviewCreatedAt: true,
-            publishedReply: true,
-            replyPublishedAt: true
-          }
-        });
-
         if (existing) {
-          const updateData = reviewUpdateData(review);
-          if (!reviewProviderFieldsChanged(existing, updateData)) {
+          if (!repairStatus && !reviewProviderFieldsChanged(existing, updateData)) {
             continue;
           }
           const savedReview = await this.prisma.review.update({
             where: { id: existing.id },
-            data: updateData
+            data: { ...updateData, ...(updateData.hasOwnerReply ? { status: "published" } : {}) }
           });
           await this.webhooks.emitForLocation(location.id, {
             eventType: "review.updated",
@@ -233,7 +225,7 @@ export class GoogleReviewSyncService implements OnApplicationShutdown {
             resourceVersion: createdReview.updatedAt.toISOString(),
             data: { locationId: location.id, status: createdReview.status, rating: createdReview.rating }
           });
-          await this.enqueueAutomaticDraft(createdReview.id);
+          if (!createdReview.hasOwnerReply) await this.enqueueAutomaticDraft(createdReview.id);
           created += 1;
         }
       }
@@ -249,8 +241,15 @@ export class GoogleReviewSyncService implements OnApplicationShutdown {
     }
 
     const codex = await this.settings.getCodexSettings();
-    const [jobRun] = await Promise.all([
-      this.prisma.jobRun.create({
+    const jobRun = await this.prisma.$transaction(async (tx) => {
+      await tx.review.update({
+        where: { id: reviewId, status: "new", hasOwnerReply: false },
+        data: {
+          status: "analysis_pending",
+          actions: { create: { type: "semantic_generate_queued", metadata: { source: "google-review-sync" } } }
+        }
+      });
+      return tx.jobRun.create({
         data: {
           reviewId,
           type: semanticJobNames.generateReply,
@@ -260,20 +259,8 @@ export class GoogleReviewSyncService implements OnApplicationShutdown {
           promptVersion: "review-pilot-v1",
           outputSchemaVersion: "review-analysis-v1"
         }
-      }),
-      this.prisma.review.update({
-        where: { id: reviewId },
-        data: {
-          status: "analysis_pending",
-          actions: {
-            create: {
-              type: "semantic_generate_queued",
-              metadata: { source: "google-review-sync" }
-            }
-          }
-        }
-      })
-    ]);
+      });
+    });
 
     await this.semanticQueue.add(
       semanticJobNames.generateReply,
@@ -359,14 +346,9 @@ function resolveEnabledAt(previousStatus: ReviewSyncStatus | null, fallback: Dat
   return fallback;
 }
 
-function isReviewInSyncWindow(review: GoogleReview, syncWindow: { start: Date; end: Date }): boolean {
-  const reviewTime = parseDate(review.updateTime)
-    ?? parseDate(review.reviewReply?.updateTime)
-    ?? parseDate(review.createTime);
-  if (!reviewTime) {
-    return false;
-  }
-  return reviewTime.getTime() >= syncWindow.start.getTime() && reviewTime.getTime() <= syncWindow.end.getTime();
+export function isReviewInSyncWindow(review: GoogleReview, syncWindow: { start: Date; end: Date }): boolean {
+  const times = [parseDate(review.updateTime) ?? parseDate(review.createTime), parseDate(review.reviewReply?.updateTime)];
+  return times.some((time) => time !== null && time >= syncWindow.start && time <= syncWindow.end);
 }
 
 function parseDate(value: string | null | undefined): Date | null {
@@ -383,9 +365,18 @@ function reviewUpdateData(review: GoogleReview) {
     rating: starRatingToNumber(review.starRating),
     reviewText: review.comment ?? null,
     reviewCreatedAt: review.createTime ? new Date(review.createTime) : null,
-    publishedReply: review.reviewReply?.comment ?? null,
-    replyPublishedAt: review.reviewReply?.updateTime ? new Date(review.reviewReply.updateTime) : null
+    ...googleOwnerReplyFields(review.reviewReply)
   };
+}
+
+function providerReviewId(review: GoogleReview) {
+  return review.reviewId ?? review.name.split("/").pop() ?? review.name;
+}
+
+function ownerReplyChanged(existing: ReturnType<typeof reviewUpdateData>, incoming: ReturnType<typeof reviewUpdateData>) {
+  return existing.hasOwnerReply !== incoming.hasOwnerReply ||
+    (incoming.hasOwnerReply && (existing.publishedReply !== incoming.publishedReply ||
+      dateValue(existing.replyPublishedAt) !== dateValue(incoming.replyPublishedAt)));
 }
 
 export function reviewProviderFieldsChanged(
@@ -396,6 +387,7 @@ export function reviewProviderFieldsChanged(
     || existing.rating !== incoming.rating
     || existing.reviewText !== incoming.reviewText
     || dateValue(existing.reviewCreatedAt) !== dateValue(incoming.reviewCreatedAt)
+    || existing.hasOwnerReply !== incoming.hasOwnerReply
     || existing.publishedReply !== incoming.publishedReply
     || dateValue(existing.replyPublishedAt) !== dateValue(incoming.replyPublishedAt);
 }
@@ -405,11 +397,12 @@ function dateValue(value: Date | null) {
 }
 
 function reviewCreateData(businessLocationId: string, googleReviewId: string, review: GoogleReview) {
+  const fields = reviewUpdateData(review);
   return {
-    ...reviewUpdateData(review),
+    ...fields,
     businessLocationId,
     googleReviewId,
-    status: review.reviewReply?.comment ? "published" as const : "new" as const
+    status: fields.hasOwnerReply ? "published" as const : "new" as const
   };
 }
 

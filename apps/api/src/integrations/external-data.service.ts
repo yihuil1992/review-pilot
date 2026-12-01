@@ -1,9 +1,9 @@
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException } from "@nestjs/common";
-import { Prisma, ReviewSeverity, ReviewStatus } from "@review-pilot/db";
+import { Prisma, ReviewSeverity } from "@review-pilot/db";
+import type { ReviewListStatus } from "@review-pilot/shared";
 import { PrismaService } from "../prisma.service.js";
+import { reviewQueueStatus, reviewQueueWhere } from "../reviews/review-queue.js";
 import type { ApiPrincipal } from "./api-auth.types.js";
-
-const unhandledStatuses: ReviewStatus[] = ["new", "analysis_pending", "draft_ready", "regeneration_pending", "publishing", "deferred", "failed"];
 
 @Injectable()
 export class ExternalDataService {
@@ -12,7 +12,7 @@ export class ExternalDataService {
   async listReviews(principal: ApiPrincipal, query: {
     cursor?: string;
     limit: number;
-    status: "unhandled" | "all";
+    status: ReviewListStatus;
     locationId?: string;
     severity?: "green" | "yellow" | "red";
     rating?: number;
@@ -23,7 +23,7 @@ export class ExternalDataService {
     const locationWhere = authorizedLocationWhere(principal, query.locationId);
     const where: Prisma.ReviewWhereInput = {
       businessLocationId: locationWhere,
-      ...(query.status === "all" ? {} : { status: { in: unhandledStatuses } }),
+      ...reviewQueueWhere(query.status),
       ...(query.rating ? { rating: query.rating } : {}),
       ...(query.severity ? { analysis: { severity: query.severity as ReviewSeverity } } : {}),
       ...(query.updatedSince ? { updatedAt: { gte: new Date(query.updatedSince) } } : {}),
@@ -199,6 +199,7 @@ function toExternalReview(review: ExternalReviewPayload) {
     text: review.reviewText ?? "",
     reviewCreatedAt: review.reviewCreatedAt?.toISOString() ?? null,
     status: review.status,
+    queueStatus: reviewQueueStatus(review),
     analysis: review.analysis ? {
       severity: review.analysis.severity,
       priority: review.analysis.priority,

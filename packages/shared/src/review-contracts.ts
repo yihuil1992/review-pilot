@@ -47,8 +47,11 @@ export const RegenerateReplyInputSchema = z.object({
   ownerInstruction: z.string().min(1).max(1000)
 });
 
+export const ReviewListStatusSchema = z.enum(["unhandled", "replied", "handled", "all"]);
+export type ReviewListStatus = z.infer<typeof ReviewListStatusSchema>;
+
 export const ReviewListQuerySchema = z.object({
-  status: z.enum(["unhandled", "all"]).default("unhandled"),
+  status: ReviewListStatusSchema.default("unhandled"),
   locationId: z.string().optional(),
   severity: ReviewSeveritySchema.optional(),
   rating: z.coerce.number().int().min(1).max(5).optional()
@@ -70,3 +73,13 @@ export const PublishReplyBodySchema = z.object({
 export type AnalyzeReviewInput = z.infer<typeof AnalyzeReviewInputSchema>;
 export type AnalyzeReviewOutput = z.infer<typeof AnalyzeReviewOutputSchema>;
 export type RegenerateReplyInput = z.infer<typeof RegenerateReplyInputSchema>;
+
+export function googleOwnerReplyFields(reply?: { comment?: string; updateTime?: string }) {
+  const comment = reply?.comment;
+  const publishedReply = comment?.trim() ? comment : null;
+  return {
+    hasOwnerReply: publishedReply !== null,
+    publishedReply,
+    replyPublishedAt: publishedReply && reply?.updateTime ? new Date(reply.updateTime) : null
+  };
+}

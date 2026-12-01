@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ReviewListStatusSchema } from "./review-contracts.js";
 
 export const ApiClientEnvironmentSchema = z.enum(["test", "live"]);
 
@@ -29,7 +30,7 @@ export const CursorPageQuerySchema = z.object({
 }).strict();
 
 export const ExternalReviewListQuerySchema = CursorPageQuerySchema.extend({
-  status: z.enum(["unhandled", "all"]).default("unhandled"),
+  status: ReviewListStatusSchema.default("unhandled"),
   locationId: z.string().min(1).optional(),
   severity: z.enum(["green", "yellow", "red"]).optional(),
   rating: z.coerce.number().int().min(1).max(5).optional(),
