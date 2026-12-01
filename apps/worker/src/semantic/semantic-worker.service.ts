@@ -101,8 +101,8 @@ export class SemanticWorkerService implements OnModuleInit, OnModuleDestroy {
           errorMessage: message
         }
       });
-      await this.prisma.review.update({
-        where: { id: reviewId },
+      await this.prisma.review.updateMany({
+        where: { id: reviewId, hasOwnerReply: false, status: { notIn: ["published", "manual_handled"] } },
         data: { status: "failed" }
       });
       await this.operations.failByJobRunId(jobRunId, error);
@@ -189,80 +189,82 @@ export class SemanticWorkerService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async persistSemanticOutput(reviewId: string, output: AnalyzeReviewOutput, instruction?: string) {
-    const version = (await this.prisma.replyDraft.count({ where: { reviewId } })) + 1;
-    const review = await this.prisma.review.findUnique({
-      where: { id: reviewId },
-      select: {
-        businessLocationId: true,
-        businessLocation: {
-          select: { notificationPhoneNumber: true }
-        }
-      }
-    });
-    if (!review) {
-      throw new Error("Review not found");
-    }
-    const hasNotificationPhone = Boolean(review.businessLocation.notificationPhoneNumber);
-    const draft = await this.prisma.replyDraft.create({
-      data: {
-        reviewId,
-        aiBody: output.draftReply,
-        body: output.draftReply,
-        instruction,
-        version,
-        userEdited: false
-      }
-    });
-
-    await this.prisma.reviewAnalysis.upsert({
-      where: { reviewId },
-      create: {
-        reviewId,
-        severity: output.severity as ReviewSeverity,
-        priority: output.priority as ReviewPriority,
-        issues: output.issues,
-        positives: output.positives,
-        keywords: output.keywords,
-        publishRisk: output.publishRisk as Prisma.InputJsonValue,
-        reasoning: output.reasoning
-      },
-      update: {
-        severity: output.severity as ReviewSeverity,
-        priority: output.priority as ReviewPriority,
-        issues: output.issues,
-        positives: output.positives,
-        keywords: output.keywords,
-        publishRisk: output.publishRisk as Prisma.InputJsonValue,
-        reasoning: output.reasoning
-      }
-    });
-
-    const updatedReview = await this.prisma.review.update({
-      where: { id: reviewId },
-      data: {
-        status: "draft_ready",
-        latestDraftId: draft.id,
-        notifyAt: hasNotificationPhone ? calculateNotifyAt(output.severity) : null,
-        notified: false,
-        notificationSentAt: null,
-        notificationStatus: hasNotificationPhone ? "pending" : "skipped",
-        notificationLastError: null,
-        actions: {
-          create: {
-            type: instruction ? "regenerated" : "draft_generated",
-            metadata: { source: "codex-subscription-worker" }
+    return this.prisma.$transaction(async (tx) => {
+      const version = (await tx.replyDraft.count({ where: { reviewId } })) + 1;
+      const review = await tx.review.findUnique({
+        where: { id: reviewId },
+        select: {
+          businessLocationId: true,
+          businessLocation: {
+            select: { notificationPhoneNumber: true }
           }
         }
+      });
+      if (!review) {
+        throw new Error("Review not found");
       }
-    });
+      const hasNotificationPhone = Boolean(review.businessLocation.notificationPhoneNumber);
+      const draft = await tx.replyDraft.create({
+        data: {
+          reviewId,
+          aiBody: output.draftReply,
+          body: output.draftReply,
+          instruction,
+          version,
+          userEdited: false
+        }
+      });
 
-    return {
-      draft,
-      locationId: review.businessLocationId,
-      notificationStatus: updatedReview.notificationStatus,
-      notifyAt: updatedReview.notifyAt,
-      reviewUpdatedAt: updatedReview.updatedAt
-    };
+      await tx.reviewAnalysis.upsert({
+        where: { reviewId },
+        create: {
+          reviewId,
+          severity: output.severity as ReviewSeverity,
+          priority: output.priority as ReviewPriority,
+          issues: output.issues,
+          positives: output.positives,
+          keywords: output.keywords,
+          publishRisk: output.publishRisk as Prisma.InputJsonValue,
+          reasoning: output.reasoning
+        },
+        update: {
+          severity: output.severity as ReviewSeverity,
+          priority: output.priority as ReviewPriority,
+          issues: output.issues,
+          positives: output.positives,
+          keywords: output.keywords,
+          publishRisk: output.publishRisk as Prisma.InputJsonValue,
+          reasoning: output.reasoning
+        }
+      });
+
+      const updatedReview = await tx.review.update({
+        where: { id: reviewId, hasOwnerReply: false, status: { notIn: ["published", "manual_handled"] } },
+        data: {
+          status: "draft_ready",
+          latestDraftId: draft.id,
+          notifyAt: hasNotificationPhone ? calculateNotifyAt(output.severity) : null,
+          notified: false,
+          notificationSentAt: null,
+          notificationStatus: hasNotificationPhone ? "pending" : "skipped",
+          notificationLastError: null,
+          actions: {
+            create: {
+              type: instruction ? "regenerated" : "draft_generated",
+              metadata: { source: "codex-subscription-worker" }
+            }
+          }
+        }
+      });
+
+      return {
+        draft,
+        locationId: review.businessLocationId,
+        notificationStatus: updatedReview.notificationStatus,
+        notifyAt: updatedReview.notifyAt,
+        reviewUpdatedAt: updatedReview.updatedAt
+      };
+    });
   }
 }
 

@@ -135,6 +135,7 @@ model Review {
   reviewCreatedAt       DateTime?
   status                ReviewStatus @default(new)
   latestDraftId         String?
+  hasOwnerReply         Boolean      @default(false)
   publishedReply        String?
   replyPublishedAt      DateTime?
   notifyAt              DateTime?

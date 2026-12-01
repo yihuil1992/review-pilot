@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException, UnauthorizedException } from "@nestjs/common";
 import { Prisma, ReviewSeverity, ReviewStatus } from "@review-pilot/db";
-import { assessReplyPublishRisk } from "@review-pilot/shared";
+import { assessReplyPublishRisk, type ReviewListStatus } from "@review-pilot/shared";
 import { PrismaService } from "../prisma.service.js";
 import { SemanticQueueService } from "../semantic/semantic-queue.service.js";
 import { GoogleService } from "../google/google.service.js";
@@ -8,20 +8,10 @@ import { NotificationsService } from "../notifications/notifications.service.js"
 import { SettingsService } from "../settings/settings.service.js";
 import { TwilioService } from "../twilio/twilio.service.js";
 import { WebhookService } from "../integrations/webhook.service.js";
-
-const unhandledStatuses: ReviewStatus[] = [
-  "new",
-  "analysis_pending",
-  "draft_ready",
-  "regeneration_pending",
-  "publishing",
-  "deferred",
-  "failed"
-];
+import { reviewQueueStatus, reviewQueueWhere } from "./review-queue.js";
 
 const publishLimitPerDay = 10;
 const publishIntervalMs = 5 * 60 * 1000;
-const completedStatuses: ReviewStatus[] = ["published", "manual_handled"];
 
 @Injectable()
 export class ReviewsService {
@@ -35,7 +25,7 @@ export class ReviewsService {
     @Inject(WebhookService) private readonly webhooks: WebhookService
   ) {}
 
-  async list(query: { status?: "unhandled" | "all"; locationId?: string; severity?: string; rating?: number }) {
+  async list(query: { status?: ReviewListStatus; locationId?: string; severity?: string; rating?: number }) {
     const limit = 100;
     const where = reviewListWhere(query);
     const [reviews, total] = await Promise.all([
@@ -89,12 +79,12 @@ export class ReviewsService {
 
   async generate(reviewId: string, currentDraftBody?: string) {
     const review = await this.loadReviewForSemantic(reviewId);
-    this.assertReviewActionable(review.status);
+    this.assertReviewActionable(review);
     await this.saveLatestDraftEdit(reviewId, currentDraftBody);
     const codex = await this.settings.getCodexSettings();
-    const [jobRun] = await Promise.all([
+    const [jobRun] = await this.prisma.$transaction([
       this.createSemanticJobRun(reviewId, "semantic.generateReply", codex.model),
-      this.prisma.review.update({ where: { id: reviewId }, data: { status: "analysis_pending" } })
+      this.prisma.review.update({ where: { id: reviewId, ...reviewQueueWhere("unhandled") }, data: { status: "analysis_pending" } })
     ]);
     const job = await this.semanticQueue.enqueueGenerate({ reviewId, jobRunId: jobRun.id });
     return { queued: true, job, review: await this.get(reviewId) };
@@ -102,7 +92,7 @@ export class ReviewsService {
 
   async regenerate(reviewId: string, instruction: string, currentDraftBody?: string) {
     const review = await this.loadReviewForSemantic(reviewId);
-    this.assertReviewActionable(review.status);
+    this.assertReviewActionable(review);
     const savedDraft = await this.saveLatestDraftEdit(reviewId, currentDraftBody);
     const currentDraft = savedDraft?.body ?? currentDraftBody ?? review.drafts[0]?.body;
     if (!currentDraft) {
@@ -110,9 +100,9 @@ export class ReviewsService {
     }
 
     const codex = await this.settings.getCodexSettings();
-    const [jobRun] = await Promise.all([
+    const [jobRun] = await this.prisma.$transaction([
       this.createSemanticJobRun(reviewId, "semantic.regenerateReply", codex.model),
-      this.prisma.review.update({ where: { id: reviewId }, data: { status: "regeneration_pending" } })
+      this.prisma.review.update({ where: { id: reviewId, ...reviewQueueWhere("unhandled") }, data: { status: "regeneration_pending" } })
     ]);
     const job = await this.semanticQueue.enqueueRegenerate({ reviewId, jobRunId: jobRun.id, instruction, currentDraftBody: currentDraft });
     return { queued: true, job, review: await this.get(reviewId) };
@@ -130,10 +120,7 @@ export class ReviewsService {
     if (!review) {
       throw new Error("Review not found");
     }
-    this.assertReviewActionable(review.status);
-    if (review.status === "published" && review.publishedReply === finalBody) {
-      return this.get(reviewId);
-    }
+    this.assertReviewActionable(review);
     const draft = await this.saveLatestDraftEdit(reviewId, finalBody);
     const manualRisk = assessReplyPublishRisk({
       rating: review.rating,
@@ -149,14 +136,15 @@ export class ReviewsService {
     const mode = publishTestMode ? "test" : "live";
     let publishedReview: { updatedAt: Date };
     try {
-      await this.prisma.review.update({ where: { id: reviewId }, data: { status: "publishing" } });
+      await this.prisma.review.update({ where: { id: reviewId, ...reviewQueueWhere("unhandled") }, data: { status: "publishing" } });
       if (!publishTestMode) {
         await this.google.publishReply(reviewId, finalBody);
       }
       publishedReview = await this.prisma.review.update({
-        where: { id: reviewId },
+        where: { id: reviewId, ...(publishTestMode ? { hasOwnerReply: false } : {}) },
         data: {
           status: "published",
+          hasOwnerReply: !publishTestMode,
           publishedReply: finalBody,
           replyPublishedAt: publishTestMode ? null : new Date(),
           actions: {
@@ -210,9 +198,9 @@ export class ReviewsService {
     if (!review) {
       throw new Error("Review not found");
     }
-    this.assertReviewActionable(review.status);
+    this.assertReviewActionable(review);
     const updated = await this.prisma.review.update({
-      where: { id: reviewId },
+      where: { id: reviewId, ...reviewQueueWhere("unhandled") },
       data: {
         status: "manual_handled",
         actions: { create: { type: "manual_handled", metadata: { source } } }
@@ -267,7 +255,7 @@ export class ReviewsService {
     return review;
   }
 
-  private async createSemanticJobRun(reviewId: string, type: string, model: string) {
+  private createSemanticJobRun(reviewId: string, type: string, model: string) {
     return this.prisma.jobRun.create({
       data: {
         reviewId,
@@ -378,8 +366,8 @@ export class ReviewsService {
     }
   }
 
-  private assertReviewActionable(status: ReviewStatus) {
-    if (completedStatuses.includes(status)) {
+  private assertReviewActionable(review: { status: ReviewStatus; hasOwnerReply: boolean }) {
+    if (reviewQueueStatus(review) !== "unhandled") {
       throw new ConflictException("This review has already been handled");
     }
   }
@@ -412,9 +400,9 @@ function reviewIncludes() {
   };
 }
 
-function reviewListWhere(query: { status?: "unhandled" | "all"; locationId?: string; severity?: string; rating?: number }): Prisma.ReviewWhereInput {
+function reviewListWhere(query: { status?: ReviewListStatus; locationId?: string; severity?: string; rating?: number }): Prisma.ReviewWhereInput {
   return {
-    ...(query.status === "all" ? {} : { status: { in: unhandledStatuses } }),
+    ...reviewQueueWhere(query.status ?? "unhandled"),
     ...(query.locationId ? { businessLocationId: query.locationId } : {}),
     ...(query.rating ? { rating: query.rating } : {}),
     ...(query.severity ? { analysis: { severity: query.severity as ReviewSeverity } } : {})
@@ -436,6 +424,7 @@ function toReviewDto(review: Prisma.ReviewGetPayload<{ include: ReturnType<typeo
     text: review.reviewText ?? "",
     reviewCreatedAt: review.reviewCreatedAt?.toISOString() ?? null,
     status: review.status,
+    queueStatus: reviewQueueStatus(review),
     analysis: review.analysis
       ? {
           severity: review.analysis.severity,

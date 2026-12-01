@@ -1,4 +1,4 @@
-import { assertExternalActionsAllowed, assertGoogleOAuthSetupAllowed } from "@review-pilot/shared";
+import { googleOwnerReplyFields, assertExternalActionsAllowed, assertGoogleOAuthSetupAllowed } from "@review-pilot/shared";
 import { BadGatewayException, BadRequestException, Inject, Injectable } from "@nestjs/common";
 import { Prisma } from "@review-pilot/db";
 import { randomBytes } from "node:crypto";
@@ -273,6 +273,7 @@ export class GoogleService {
       const response = await googleFetch<GoogleReviewsResponse>(url.toString(), token);
       for (const review of response.reviews ?? []) {
         const googleReviewId = review.reviewId ?? review.name.split("/").pop() ?? review.name;
+        const reply = googleOwnerReplyFields(review.reviewReply);
         const existing = await this.prisma.review.upsert({
           where: {
             businessLocationId_googleReviewId: {
@@ -287,17 +288,16 @@ export class GoogleService {
             rating: starRatingToNumber(review.starRating),
             reviewText: review.comment ?? null,
             reviewCreatedAt: review.createTime ? new Date(review.createTime) : null,
-            status: review.reviewReply?.comment ? "published" : "new",
-            publishedReply: review.reviewReply?.comment ?? null,
-            replyPublishedAt: review.reviewReply?.updateTime ? new Date(review.reviewReply.updateTime) : null
+            status: reply.hasOwnerReply ? "published" : "new",
+            ...reply
           },
           update: {
             authorName: review.reviewer?.displayName ?? null,
             rating: starRatingToNumber(review.starRating),
             reviewText: review.comment ?? null,
             reviewCreatedAt: review.createTime ? new Date(review.createTime) : null,
-            publishedReply: review.reviewReply?.comment ?? undefined,
-            replyPublishedAt: review.reviewReply?.updateTime ? new Date(review.reviewReply.updateTime) : undefined
+            ...reply,
+            ...(reply.hasOwnerReply ? { status: "published" } : {})
           }
         });
         imported += existing ? 1 : 0;

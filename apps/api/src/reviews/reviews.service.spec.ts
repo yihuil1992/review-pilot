@@ -58,6 +58,12 @@ describe("ReviewsService webhook coverage", () => {
     }, "location-1");
   });
 
+  it("rejects a second reply on a historical draft with an existing Google response", async () => {
+    prisma.review.findUnique.mockResolvedValue({ status: "draft_ready", hasOwnerReply: true });
+    await expect(service.publish("review-1", "Another reply")).rejects.toThrow("already been handled");
+    expect(google.publishReply).not.toHaveBeenCalled();
+  });
+
   it("emits publish.succeeded from the shared publish service", async () => {
     prisma.review.findUnique.mockResolvedValue({
       id: "review-1",
@@ -80,6 +86,9 @@ describe("ReviewsService webhook coverage", () => {
 
     await service.publish("review-1", "Thank you!", "owner");
 
+    expect(prisma.review.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ hasOwnerReply: false, replyPublishedAt: null })
+    }));
     expect(webhooks.emitForLocation).toHaveBeenCalledWith({
       eventType: "publish.succeeded",
       resourceType: "review",
