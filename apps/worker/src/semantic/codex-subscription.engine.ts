@@ -172,8 +172,9 @@ Rules:
 - Do not edit files.
 - Do not browse the web.
 - Do not include markdown.
-- The reply should be concise, specific, professional, and natural.
-- If historical replies are provided, learn their tone and structure without copying wording.
+- Default to one or two short sentences for draftReply. One sentence is enough for a rating-only review or a simple compliment.
+- Address the guest's main point in a natural, professional tone. Skip generic sign-offs.
+- Use historical replies as a guide to tone, even when the examples are longer. Use your own words.
 - If the review mentions food safety, discrimination, legal threats, refunds, illness, pests, harassment, or extreme accusations, mark publishRisk.requiresHumanReview as true.
 
 Review:
@@ -189,6 +190,8 @@ function buildRegeneratePrompt(input: RegenerateReplyInput): string {
 
 Current draft:
 ${input.currentDraft}
+
+Keep the revised reply brief by default. Follow the owner's requested length or level of detail when specified.
 
 Owner regeneration instruction:
 ${input.ownerInstruction}
